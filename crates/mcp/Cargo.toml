@@ -21,3 +21,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 rmcp = { version = "3.9.0", features = ["server", "transport-io", "macros"] }
 schemars = "1"
+
+[dev-dependencies]
+adsb.workspace = true
+track.workspace = true
+rmcp = { version = "3.9.0", features = ["client", "server", "transport-io", "macros"] }

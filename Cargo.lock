@@ -1796,6 +1796,7 @@ dependencies = [
 name = "overhead-mcp"
 version = "0.1.0"
 dependencies = [
+ "adsb",
  "anyhow",
  "chrono",
  "clap",
@@ -1807,6 +1808,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "track",
 ]
 
 [[package]]
@@ -2381,6 +2383,7 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
  "uuid",

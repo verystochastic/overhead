@@ -9,7 +9,8 @@ Live data comes from [adsb.fi](https://adsb.fi) open data, used under its person
 | Phase | What | State |
 |---|---|---|
 | 1 | Ingest from free APIs, pass tracking, storage | **done** |
-| 2 | MCP server exposing the data as tools; agent harness as MCP client | next |
+| 2a | MCP server exposing the data as tools (`overhead-mcp`) | **done** |
+| 2b | Agent harness as MCP client | next |
 | 3 | Pattern learning, anomaly flags, weekly briefing with map | planned |
 | 4 | Rust vs Python benchmarks (tracking, decoding) | planned |
 | 5 | Local RTL-SDR receiver as a second `Source` | optional |
@@ -26,6 +27,26 @@ cargo run --release -- stats
 cargo run --release -- passes --hours 2
 ```
 
+## Ask Claude about it (MCP)
+
+`overhead-mcp` serves the data to Claude Code or any other MCP host over stdio. The host runs the model, so a Claude Pro or Max login is enough and no API key is needed.
+
+```sh
+cargo build --release -p overhead-mcp
+claude mcp add -s user overhead -- "$PWD/target/release/overhead-mcp"
+claude   # "what flew over in the last 6 hours?", "how often does N294AK come by?"
+```
+
+| Tool | What it returns |
+|---|---|
+| `stats` | Counts of aircraft, passes and positions, and the time range covered |
+| `recent_passes` | Passes in the last N hours, optionally military only |
+| `aircraft` | One airframe by tail number or ICAO hex, with its recent passes |
+| `pass_track` | The time-ordered flight path of one pass, thinned to a point budget |
+| `frequent_visitors` | The aircraft with the most passes in the last N days |
+
+All tools are read-only (`readOnlyHint`) and return structured content with an output schema generated from the `store` types. Bad arguments come back as tool errors the model can read. The server instructions tell the model never to state the receiver's location.
+
 ## Layout
 
 | Crate | Role |
@@ -34,6 +55,7 @@ cargo run --release -- passes --hours 2
 | `track` | Pure logic that turns snapshots into deduplicated positions and passes |
 | `store` | SurrealDB schema, writes and queries |
 | `harness` | Domain-agnostic Claude agent loop, carried over from hk-pipeline |
+| `mcp` | `overhead-mcp`, the MCP server, built on the official `rmcp` SDK |
 | root | `overhead` CLI |
 
 ## Design notes
@@ -51,4 +73,5 @@ cargo test --workspace
 # store tests against a real SurrealDB:
 surreal start memory --bind 127.0.0.1:8124 --user root --pass root
 OVERHEAD_TEST_SURREAL=127.0.0.1:8124 cargo test -p store --test live
+OVERHEAD_TEST_SURREAL=127.0.0.1:8124 cargo test -p overhead-mcp --test live
 ```
