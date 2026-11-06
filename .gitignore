@@ -1,0 +1,5 @@
+/target
+.env
+agent-runs/
+reports/
+history.txt

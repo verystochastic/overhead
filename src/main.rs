@@ -1,0 +1,206 @@
+use std::time::Duration;
+
+use adsb::{Area, HttpSource, Provider, Source};
+use anyhow::{bail, Result};
+use clap::{Args, Parser, Subcommand};
+use store::Store;
+use track::Tracker;
+
+#[derive(Parser)]
+#[command(
+    name = "overhead",
+    about = "Log and analyse the aircraft flying over a location"
+)]
+struct Cli {
+    #[command(flatten)]
+    db: DbArgs,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct DbArgs {
+    #[arg(
+        long,
+        env = "SURREAL_URL",
+        default_value = "127.0.0.1:8000",
+        global = true
+    )]
+    surreal_url: String,
+    #[arg(long, env = "SURREAL_USER", default_value = "root", global = true)]
+    surreal_user: String,
+    #[arg(
+        long,
+        env = "SURREAL_PASS",
+        default_value = "root",
+        hide_env_values = true,
+        global = true
+    )]
+    surreal_pass: String,
+    #[arg(long, env = "SURREAL_NS", default_value = "overhead", global = true)]
+    surreal_ns: String,
+    #[arg(long, env = "SURREAL_DB", default_value = "sky", global = true)]
+    surreal_db: String,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Poll a provider and record every aircraft in range until stopped with Ctrl-C.
+    Ingest(IngestArgs),
+    /// Show how much data has been collected.
+    Stats,
+    /// List recent passes.
+    Passes {
+        /// How far back to look, in hours.
+        #[arg(long, default_value_t = 1.0)]
+        hours: f64,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+#[derive(Args)]
+struct IngestArgs {
+    /// Centre latitude. Set it in the environment to keep your location out of shell history.
+    #[arg(long, env = "OVERHEAD_LAT", allow_negative_numbers = true)]
+    lat: f64,
+    /// Centre longitude.
+    #[arg(long, env = "OVERHEAD_LON", allow_negative_numbers = true)]
+    lon: f64,
+    /// Radius in nautical miles (1 nm = 1.852 km).
+    #[arg(long, env = "OVERHEAD_RADIUS_NM", default_value_t = 25.0)]
+    radius_nm: f64,
+    /// adsb.fi (includes owner/operator) or adsb.lol.
+    #[arg(long, env = "OVERHEAD_PROVIDER", default_value = "adsb.fi")]
+    provider: Provider,
+    /// Seconds between polls.
+    #[arg(long, default_value_t = 10)]
+    interval_secs: u64,
+    /// Seconds of silence after which an aircraft's pass ends.
+    #[arg(long, default_value_t = 300)]
+    gap_secs: i64,
+    /// Stop after this many polls. Runs until Ctrl-C when omitted.
+    #[arg(long)]
+    polls: Option<u64>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let d = &cli.db;
+    let store = Store::connect(
+        &d.surreal_url,
+        &d.surreal_user,
+        &d.surreal_pass,
+        &d.surreal_ns,
+        &d.surreal_db,
+    )
+    .await?;
+    store.setup().await?;
+
+    match cli.command {
+        Command::Ingest(args) => ingest(store, args).await,
+        Command::Stats => {
+            println!("{}", serde_json::to_string_pretty(&store.stats().await?)?);
+            Ok(())
+        }
+        Command::Passes { hours, limit } => {
+            let since = chrono::Utc::now() - chrono::Duration::seconds((hours * 3600.0) as i64);
+            for p in store.passes_since(since, limit).await? {
+                println!(
+                    "{}  {:<8} {:<9} {:<5} {:>6} nm  {:>6}-{:<6} ft  {}{}{}",
+                    &p.first_seen[11..19],
+                    p.registration.as_deref().unwrap_or(&p.hex),
+                    p.callsigns.first().map(String::as_str).unwrap_or("-"),
+                    p.type_code.as_deref().unwrap_or("?"),
+                    p.closest_nm.map_or("?".into(), |d| format!("{d:.1}")),
+                    p.min_alt_ft.map_or("gnd".into(), |a| a.to_string()),
+                    p.max_alt_ft.map_or("gnd".into(), |a| a.to_string()),
+                    p.description.as_deref().unwrap_or(""),
+                    if p.military { "  [military]" } else { "" },
+                    if p.emergency { "  [EMERGENCY]" } else { "" },
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn ingest(store: Store, args: IngestArgs) -> Result<()> {
+    let area = Area::new(args.lat, args.lon, args.radius_nm)?;
+    let source = HttpSource::new(args.provider)?;
+    let interval = Duration::from_secs(args.interval_secs);
+    if interval < source.min_interval() {
+        bail!(
+            "{} allows at most one request every {:?}",
+            source.name(),
+            source.min_interval()
+        );
+    }
+    let mut tracker = Tracker::new(chrono::Duration::seconds(args.gap_secs));
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    // Logged without the coordinates, so logs are safe to share.
+    tracing::info!(
+        provider = source.name(),
+        radius_nm = area.radius_nm,
+        interval_secs = args.interval_secs,
+        "Ingesting. Data: {}; see their terms of use.",
+        source.name()
+    );
+
+    let mut polls = 0u64;
+    let mut failures = 0u32;
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = tokio::signal::ctrl_c() => break,
+        }
+
+        match source.fetch(area).await {
+            Ok(snap) => {
+                failures = 0;
+                let update = tracker.observe(&snap);
+                if let Err(e) = store.record(&snap, &update).await {
+                    tracing::error!(error = %format!("{e:#}"), "Failed to store snapshot");
+                } else {
+                    tracing::info!(
+                        in_range = snap.aircraft.len(),
+                        new_positions = update.positions.len(),
+                        open_passes = tracker.open_passes(),
+                        closed = update.closed.len(),
+                        "Poll"
+                    );
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                tracing::warn!(error = %format!("{e:#}"), failures, "Fetch failed");
+                // Back off on repeated failures so we don't hammer a struggling free service.
+                let backoff = Duration::from_secs(5 * 2u64.pow(failures.min(6)));
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = tokio::signal::ctrl_c() => break,
+                }
+            }
+        }
+
+        polls += 1;
+        if args.polls.is_some_and(|max| polls >= max) {
+            break;
+        }
+    }
+
+    let open = tracker.flush();
+    tracing::info!(passes = open.len(), "Stopping; closing open passes");
+    store.close_passes(&open).await
+}
