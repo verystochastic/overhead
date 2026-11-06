@@ -58,6 +58,9 @@ enum Command {
         hours: f64,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Only passes that came within this many nautical miles, e.g. 1.5.
+        #[arg(long)]
+        within_nm: Option<f64>,
     },
     /// Ask Claude about the traffic. Tools come from overhead-mcp; needs ANTHROPIC_API_KEY.
     Ask(agent::AskArgs),
@@ -124,9 +127,9 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&store.stats().await?)?);
             Ok(())
         }
-        Command::Passes { hours, limit } => {
+        Command::Passes { hours, limit, within_nm } => {
             let since = chrono::Utc::now() - chrono::Duration::seconds((hours * 3600.0) as i64);
-            for p in store.passes_since(since, limit).await? {
+            for p in store.passes_since(since, within_nm, limit).await? {
                 println!(
                     "{}  {:<8} {:<9} {:<5} {:>6} nm  {:>6}-{:<6} ft  {}{}{}",
                     &p.first_seen[11..19],

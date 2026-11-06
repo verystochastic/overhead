@@ -94,6 +94,14 @@ async fn tools_over_mcp() {
     assert_eq!(military["count"], 1);
     assert_eq!(military["passes"][0]["hex"], "ae1234");
 
+    // The helicopter came within 3.0 nm, the airliner 2.0 nm.
+    let near = call(&client, "recent_passes", json!({ "hours": 1, "within_nm": 2.5 })).await;
+    let near = ok(&near);
+    assert_eq!(near["count"], 1);
+    assert_eq!(near["passes"][0]["hex"], "a30460");
+    let bad_distance = call(&client, "recent_passes", json!({ "within_nm": 0 })).await;
+    assert_eq!(bad_distance.is_error, Some(true));
+
     let profile = call(&client, "aircraft", json!({ "id": "n294ak" })).await;
     let profile = ok(&profile);
     assert_eq!(profile["found"], true);

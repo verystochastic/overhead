@@ -65,8 +65,15 @@ async fn records_and_reads_back() {
     );
 
     let since = Utc.timestamp_millis_opt(t0).unwrap() - Duration::hours(1);
-    let passes = store.passes_since(since, 10).await.unwrap();
+    let passes = store.passes_since(since, None, 10).await.unwrap();
     assert_eq!(passes.len(), 2);
+    // The airliner came within 2.0 nm, the private aircraft 4.5 nm.
+    let near = store.passes_since(since, Some(3.0), 10).await.unwrap();
+    assert_eq!(near.len(), 1);
+    assert_eq!(near[0].hex, "a30460");
+    let near_visitors = store.frequent_visitors(since, Some(3.0), 10).await.unwrap();
+    assert_eq!(near_visitors.len(), 1);
+    assert_eq!(store.frequent_visitors(since, None, 10).await.unwrap().len(), 2);
 
     let a = passes.iter().find(|p| p.hex == "a30460").unwrap();
     assert_eq!(

@@ -36,6 +36,13 @@ fn failed(e: impl std::fmt::Display) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))])
 }
 
+fn check_distance(within_nm: Option<f64>) -> Result<(), CallToolResult> {
+    match within_nm {
+        Some(d) if !(0.1..=250.0).contains(&d) => Err(failed("'within_nm' must be between 0.1 and 250")),
+        _ => Ok(()),
+    }
+}
+
 fn check_range(name: &str, value: u32, min: u32, max: u32) -> Result<(), CallToolResult> {
     if (min..=max).contains(&value) {
         Ok(())
@@ -55,6 +62,10 @@ pub struct RecentPassesArgs {
     /// Only military aircraft.
     #[serde(default)]
     pub military_only: bool,
+    /// Only passes whose closest approach was within this many nautical miles of the
+    /// receiver (0.1-250), e.g. 1.5 for "over my neighbourhood". Omit for the whole area.
+    #[serde(default)]
+    pub within_nm: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -83,6 +94,9 @@ pub struct FrequentVisitorsArgs {
     /// Maximum aircraft to return (1-100). Default 20.
     #[serde(default = "default_visitors")]
     pub limit: u32,
+    /// Only count passes that came within this many nautical miles (0.1-250).
+    #[serde(default)]
+    pub within_nm: Option<f64>,
 }
 
 fn default_hours() -> u32 {
@@ -107,6 +121,8 @@ fn default_visitors() -> u32 {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Passes {
     pub since: String,
+    /// The distance filter applied, if any.
+    pub within_nm: Option<f64>,
     pub count: usize,
     pub passes: Vec<PassSummary>,
 }
@@ -152,20 +168,22 @@ impl OverheadServer {
     }
 
     /// Passes that started within the last N hours, newest first, with aircraft type,
-    /// registration, callsigns, closest approach and altitude range.
+    /// registration, callsigns, closest approach and altitude range. Use within_nm to
+    /// narrow to aircraft that came close, e.g. directly over the neighbourhood.
     #[tool(annotations(title = "Recent passes", read_only_hint = true, open_world_hint = false))]
     async fn recent_passes(&self, Parameters(args): Parameters<RecentPassesArgs>) -> Result<Json<Passes>, CallToolResult> {
         check_range("hours", args.hours, 1, 720)?;
         check_range("limit", args.limit, 1, 200)?;
+        check_distance(args.within_nm)?;
         let since = Utc::now() - Duration::hours(args.hours.into());
         // Filtering military passes happens after the query, so fetch generously.
         let fetch = if args.military_only { 1000 } else { args.limit as usize };
-        let mut passes = self.store.passes_since(since, fetch).await.map_err(failed)?;
+        let mut passes = self.store.passes_since(since, args.within_nm, fetch).await.map_err(failed)?;
         if args.military_only {
             passes.retain(|p| p.military);
         }
         passes.truncate(args.limit as usize);
-        Ok(Json(Passes { since: since.to_rfc3339(), count: passes.len(), passes }))
+        Ok(Json(Passes { since: since.to_rfc3339(), within_nm: args.within_nm, count: passes.len(), passes }))
     }
 
     /// Everything known about one airframe by tail number or ICAO hex: type, operator,
@@ -205,10 +223,11 @@ impl OverheadServer {
     async fn frequent_visitors(&self, Parameters(args): Parameters<FrequentVisitorsArgs>) -> Result<Json<Visitors>, CallToolResult> {
         check_range("days", args.days, 1, 365)?;
         check_range("limit", args.limit, 1, 100)?;
+        check_distance(args.within_nm)?;
         let since = Utc::now() - Duration::days(args.days.into());
         let visitors = self
             .store
-            .frequent_visitors(since, args.limit as usize)
+            .frequent_visitors(since, args.within_nm, args.limit as usize)
             .await
             .map_err(failed)?;
         Ok(Json(Visitors { since: since.to_rfc3339(), visitors }))

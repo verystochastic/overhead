@@ -281,15 +281,20 @@ impl Store {
         })
     }
 
-    /// Passes that started at or after `since`, newest first.
-    /// Passes that started at or after `since`, newest first.
+    /// Passes that started at or after `since`, newest first. With `within_nm`, only
+    /// passes whose closest approach was at most that far from the receiver.
     pub async fn passes_since(
         &self,
         since: DateTime<Utc>,
+        within_nm: Option<f64>,
         limit: usize,
     ) -> Result<Vec<PassSummary>> {
-        self.passes_where("first_seen >= <datetime>$since", since, None, limit)
-            .await
+        let condition = if within_nm.is_some() {
+            "first_seen >= <datetime>$since AND closest_nm <= $within"
+        } else {
+            "first_seen >= <datetime>$since"
+        };
+        self.passes_where(condition, since, None, within_nm, limit).await
     }
 
     /// The airframe matching a tail number (case-insensitive) or ICAO hex, with its
@@ -320,7 +325,7 @@ impl Store {
         let privacy = v["privacy"].as_bool().unwrap_or(false);
         let hex = s("hex").context("aircraft row without hex")?;
         let recent_passes = self
-            .passes_where("hex = $hex", DateTime::<Utc>::MIN_UTC, Some(&hex), recent)
+            .passes_where("hex = $hex", DateTime::<Utc>::MIN_UTC, Some(&hex), None, recent)
             .await?;
         Ok(Some(AircraftProfile {
             hex,
@@ -368,19 +373,23 @@ impl Store {
         Ok(thin(points, max_points))
     }
 
-    /// Aircraft with the most passes since `since`, most frequent first.
+    /// Aircraft with the most passes since `since`, most frequent first. With
+    /// `within_nm`, only passes that came at most that close count.
     pub async fn frequent_visitors(
         &self,
         since: DateTime<Utc>,
+        within_nm: Option<f64>,
         limit: usize,
     ) -> Result<Vec<Visitor>> {
+        let distance = if within_nm.is_some() { " AND closest_nm <= $within" } else { "" };
         let mut res = self
             .db
-            .query(
+            .query(format!(
                 "SELECT hex, count() AS passes, <string>time::max(last_seen) AS last_seen
-                 FROM pass WHERE first_seen >= <datetime>$since GROUP BY hex;",
-            )
+                 FROM pass WHERE first_seen >= <datetime>$since{distance} GROUP BY hex;"
+            ))
             .bind(("since", since.to_rfc3339()))
+            .bind(("within", within_nm.unwrap_or_default()))
             .await?;
         let rows: Vec<Value> = res.take(0)?;
         let mut counts: Vec<(String, u64, String)> = rows
@@ -418,6 +427,7 @@ impl Store {
         condition: &str,
         since: DateTime<Utc>,
         hex: Option<&str>,
+        within_nm: Option<f64>,
         limit: usize,
     ) -> Result<Vec<PassSummary>> {
         let query = format!(
@@ -436,6 +446,7 @@ impl Store {
             .query(query)
             .bind(("since", since.to_rfc3339()))
             .bind(("hex", hex.unwrap_or_default().to_string()))
+            .bind(("within", within_nm.unwrap_or_default()))
             .bind(("limit", limit as i64))
             .await?;
         let rows: Vec<Value> = res.take(0)?;
