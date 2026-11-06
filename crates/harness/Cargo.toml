@@ -14,3 +14,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+rmcp = { version = "3.9.0", default-features = false, features = ["client", "transport-child-process"] }
+
+[dev-dependencies]
+rmcp = { version = "3.9.0", features = ["client", "server", "macros", "transport-child-process"] }
+schemars = "1"

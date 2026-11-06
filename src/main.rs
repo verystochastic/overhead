@@ -6,6 +6,8 @@ use clap::{Args, Parser, Subcommand};
 use store::Store;
 use track::Tracker;
 
+mod agent;
+
 #[derive(Parser)]
 #[command(
     name = "overhead",
@@ -19,16 +21,16 @@ struct Cli {
 }
 
 #[derive(Args)]
-struct DbArgs {
+pub struct DbArgs {
     #[arg(
         long,
         env = "SURREAL_URL",
-        default_value = "127.0.0.1:8000",
+        default_value = "127.0.0.1:8001",
         global = true
     )]
-    surreal_url: String,
+    pub surreal_url: String,
     #[arg(long, env = "SURREAL_USER", default_value = "root", global = true)]
-    surreal_user: String,
+    pub surreal_user: String,
     #[arg(
         long,
         env = "SURREAL_PASS",
@@ -36,11 +38,11 @@ struct DbArgs {
         hide_env_values = true,
         global = true
     )]
-    surreal_pass: String,
+    pub surreal_pass: String,
     #[arg(long, env = "SURREAL_NS", default_value = "overhead", global = true)]
-    surreal_ns: String,
+    pub surreal_ns: String,
     #[arg(long, env = "SURREAL_DB", default_value = "home", global = true)]
-    surreal_db: String,
+    pub surreal_db: String,
 }
 
 #[derive(Subcommand)]
@@ -57,6 +59,10 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Ask Claude about the traffic. Tools come from overhead-mcp; needs ANTHROPIC_API_KEY.
+    Ask(agent::AskArgs),
+    /// List the tools overhead-mcp offers, as the agent sees them.
+    Tools(agent::McpArgs),
 }
 
 #[derive(Args)]
@@ -90,11 +96,17 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,rmcp=warn")),
         )
         .init();
 
     let cli = Cli::parse();
+    // The agent commands reach the data through overhead-mcp, not the store.
+    match cli.command {
+        Command::Ask(args) => return agent::ask(&cli.db, args).await,
+        Command::Tools(args) => return agent::tools(&cli.db, args).await,
+        _ => {}
+    }
     let d = &cli.db;
     let store = Store::connect(
         &d.surreal_url,
@@ -131,6 +143,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Ask(_) | Command::Tools(_) => unreachable!("handled above"),
     }
 }
 

@@ -10,7 +10,7 @@ Live data comes from [adsb.fi](https://adsb.fi) open data, used under its person
 |---|---|---|
 | 1 | Ingest from free APIs, pass tracking, storage | **done** |
 | 2a | MCP server exposing the data as tools (`overhead-mcp`) | **done** |
-| 2b | Agent harness as MCP client | next |
+| 2b | Agent harness as MCP client (`overhead ask`) | **done** |
 | 3 | Pattern learning, anomaly flags, weekly briefing with map | planned |
 | 4 | Rust vs Python benchmarks (tracking, decoding) | planned |
 | 5 | Local RTL-SDR receiver as a second `Source` | optional |
@@ -21,7 +21,7 @@ Live data comes from [adsb.fi](https://adsb.fi) open data, used under its person
 surreal start --bind 127.0.0.1:8001 --user root --pass root rocksdb://$HOME/overhead-db
 
 # fish: set -x OVERHEAD_LAT ...   Keep your real location out of shell history and commits.
-export SURREAL_URL=127.0.0.1:8001 OVERHEAD_LAT=47.4502 OVERHEAD_LON=-122.3088
+export OVERHEAD_LAT=47.4502 OVERHEAD_LON=-122.3088   # example only: SeaTac
 cargo run --release -- ingest --radius-nm 25      # runs until Ctrl-C
 cargo run --release -- stats
 cargo run --release -- passes --hours 2
@@ -47,6 +47,22 @@ claude   # "what flew over in the last 6 hours?", "how often does N294AK come by
 
 All tools are read-only (`readOnlyHint`) and return structured content with an output schema generated from the `store` types. Bad arguments come back as tool errors the model can read. The server instructions tell the model never to state the receiver's location.
 
+### Or use the built-in agent
+
+`overhead ask` runs the harness from `crates/harness` as an MCP client. It spawns `overhead-mcp`, discovers the tools over MCP and runs the Claude loop on them. The agent therefore sees exactly what Claude Code sees, and the harness never links the store. This calls the Anthropic API directly, so it needs an API key.
+
+```sh
+cargo build --release --workspace
+./target/release/overhead tools                     # what the agent discovers; no key needed
+export ANTHROPIC_API_KEY=...
+./target/release/overhead ask "any military traffic today?"
+./target/release/overhead ask                       # interactive
+```
+
+- **Risk is fail-safe.** Only tools annotated `readOnlyHint: true` run without asking. Any other MCP tool counts as a write and needs approval at the terminal. Without a terminal, it is refused.
+- **Structured results.** The model receives a tool's `structuredContent` when there is one. A tool error comes back as an error result carrying the server's message.
+- **Transcripts.** Each session is saved as JSONL in `agent-runs/`.
+
 ## Layout
 
 | Crate | Role |
@@ -54,7 +70,7 @@ All tools are read-only (`readOnlyHint`) and return structured content with an o
 | `adsb` | Typed model of the readsb JSON feed, plus the `Source` trait and HTTP providers |
 | `track` | Pure logic that turns snapshots into deduplicated positions and passes |
 | `store` | SurrealDB schema, writes and queries |
-| `harness` | Domain-agnostic Claude agent loop, carried over from hk-pipeline |
+| `harness` | Domain-agnostic Claude agent loop and MCP client (`harness::mcp`) |
 | `mcp` | `overhead-mcp`, the MCP server, built on the official `rmcp` SDK |
 | root | `overhead` CLI |
 

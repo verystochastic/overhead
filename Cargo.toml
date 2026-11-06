@@ -31,6 +31,7 @@ license.workspace = true
 
 [dependencies]
 adsb.workspace = true
+harness.workspace = true
 track.workspace = true
 store.workspace = true
 anyhow.workspace = true
