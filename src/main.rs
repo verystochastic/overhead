@@ -39,7 +39,7 @@ struct DbArgs {
     surreal_pass: String,
     #[arg(long, env = "SURREAL_NS", default_value = "overhead", global = true)]
     surreal_ns: String,
-    #[arg(long, env = "SURREAL_DB", default_value = "sky", global = true)]
+    #[arg(long, env = "SURREAL_DB", default_value = "home", global = true)]
     surreal_db: String,
 }
 

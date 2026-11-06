@@ -19,7 +19,7 @@ struct Cli {
     surreal_pass: String,
     #[arg(long, env = "SURREAL_NS", default_value = "overhead")]
     surreal_ns: String,
-    #[arg(long, env = "SURREAL_DB", default_value = "sky")]
+    #[arg(long, env = "SURREAL_DB", default_value = "home")]
     surreal_db: String,
 }
 
