@@ -34,6 +34,19 @@ flowchart LR
 
 Live data comes from [adsb.fi](https://adsb.fi) open data, used under its personal, non-commercial terms, or from [adsb.lol](https://adsb.lol) (ODbL). The core is written in Rust and the dashboard in plain Python and JavaScript.
 
+## Quick start: use it from your own Claude
+
+You need [Rust](https://rustup.rs) and [Claude Code](https://claude.com/claude-code). No database, no API key, no receiver:
+
+```sh
+git clone https://github.com/verystochastic/overhead && cd overhead
+cargo build --release -p overhead-mcp
+claude mcp add -s user overhead -- "$PWD/target/release/overhead-mcp"
+claude   # "what's flying over ZIP 10001 right now?", "anything military near 38.9,-77.0?"
+```
+
+Claude then has the **live tools**. They show aircraft in the air right now anywhere, from public ADS-B data. Claude uses your own Claude login, so nothing is billed to anyone else. The **history tools** (passes, frequent visitors, tracks) also become available once you record your own data; see [Record history](#record-history-optional).
+
 ## Status
 
 | Phase | What | State |
@@ -45,7 +58,9 @@ Live data comes from [adsb.fi](https://adsb.fi) open data, used under its person
 | 4 | Rust vs Python benchmarks (tracking, decoding) | planned |
 | 5 | Local RTL-SDR receiver as a second `Source` | optional |
 
-## Run
+## Record history (optional)
+
+To keep a log of everything that flies near *your* location, run SurrealDB and the ingester. The MCP server's history tools then read from it.
 
 ```sh
 surreal start --bind 127.0.0.1:8001 --user root --pass root rocksdb://$HOME/overhead-db
@@ -59,7 +74,7 @@ cargo run --release -- passes --hours 2
 
 ## Ask Claude about it (MCP)
 
-`overhead-mcp` serves the data to Claude Code or any other MCP host over stdio. The host runs the model, so a Claude Pro or Max login is enough and no API key is needed.
+`overhead-mcp` serves the data to Claude Code or any other MCP host over stdio. The host runs the model, so a Claude Pro or Max login is enough and no API key is needed. If no database is reachable, the server still starts with the live tools, and the history tools say what is missing.
 
 ```sh
 cargo build --release -p overhead-mcp
@@ -69,13 +84,15 @@ claude   # "what flew over in the last 6 hours?", "how often does N294AK come by
 
 | Tool | What it returns |
 |---|---|
+| `live_flights` | Aircraft in the air right now around a lat/lon or US ZIP, nearest first. No database needed |
+| `live_flight` | One aircraft right now by ICAO hex. No database needed |
 | `stats` | Counts of aircraft, passes and positions, and the time range covered |
 | `recent_passes` | Passes in the last N hours, optionally military only |
 | `aircraft` | One airframe by tail number or ICAO hex, with its recent passes |
 | `pass_track` | The time-ordered flight path of one pass, thinned to a point budget |
 | `frequent_visitors` | The aircraft with the most passes in the last N days |
 
-All tools are read-only (`readOnlyHint`) and return structured content with an output schema generated from the `store` types. Bad arguments come back as tool errors the model can read. The server instructions tell the model never to state the receiver's location.
+The live tools use adsb.lol (ODbL) by default; set `OVERHEAD_LIVE_PROVIDER=adsb.fi` to use adsb.fi for personal use. All tools are read-only (`readOnlyHint`) and return structured content with an output schema generated from the `store` types. Bad arguments come back as tool errors the model can read. The server instructions tell the model never to state the receiver's location.
 
 ### Or use the built-in agent
 
@@ -92,6 +109,33 @@ export ANTHROPIC_API_KEY=...
 - **Risk is fail-safe.** Only tools annotated `readOnlyHint: true` run without asking. Any other MCP tool counts as a write and needs approval at the terminal. Without a terminal, it is refused.
 - **Structured results.** The model receives a tool's `structuredContent` when there is one. A tool error comes back as an error result carrying the server's message.
 - **Transcripts.** Each session is saved as JSONL in `agent-runs/`.
+
+## JSON API
+
+`overhead serve` runs an HTTP API over the **live** feed, not the stored data. That way it can answer for any area, and it never reveals where the receiver is.
+
+```sh
+export ANTHROPIC_API_KEY=...            # optional; without it summary is null
+cargo run --release -- serve            # http://127.0.0.1:8080  (--bind to change)
+
+curl 'http://127.0.0.1:8080/v1/flights?lat=40.64&lon=-73.78&radius_nm=10'
+curl 'http://127.0.0.1:8080/v1/flights?zip=10001'
+curl 'http://127.0.0.1:8080/v1/flights/a1373d'
+```
+
+| Route | Returns |
+|---|---|
+| `GET /v1/flights/{icao_hex}` | One aircraft: identity, `category`, live `position`, a Claude `summary`, `classified_at`, `last_seen`. Returns 404 `not_tracked` if the feed doesn't currently see it. |
+| `GET /v1/flights?lat=&lon=[&radius_nm=]` or `?zip=` | Aircraft in the area, nearest first, with the same fields except `summary`. `radius_nm` defaults to 25 and is capped at 100. If both are given, lat/lon wins over zip. The response echoes the area searched in `search`. |
+| `GET /health` | Liveness and the feed in use. |
+
+- **Errors** are always JSON: `{"error": {"code": "...", "message": "..."}}`.
+- **`category`** comes from fixed rules: the military flag, cargo-airline callsigns and operators, airline callsigns, and the emitter class. The single-aircraft route refines it with Claude, and the list then reuses that refined value when it has one cached.
+- **Claude** is called at most once per aircraft. Its answer is cached for 6 hours or until the callsign changes, and concurrent requests share one call. Positions are always live.
+- **ZIP codes** resolve offline from the bundled US Census 2024 ZCTA Gazetteer (`crates/api/data/zcta.csv`, public domain). A few PO-box-only ZIPs have no entry and return 404 `unknown_zip`.
+- **Privacy:** aircraft in the FAA LADD/PIA programmes are never served.
+- **Data licence:** the API uses adsb.lol by default (ODbL), and every response carries an `x-data-attribution` header. adsb.fi data is non-commercial only, so `serve` refuses to use it without `--non-commercial`.
+- **Payments later:** `api::router_with(svc, |v1| v1.layer(...))` applies middleware to the `/v1` routes only, so a payment layer can wrap them later.
 
 ## Dashboard
 
@@ -123,6 +167,7 @@ It reads `OVERHEAD_LAT`/`OVERHEAD_LON` from the environment or `~/.config/overhe
 | `store` | SurrealDB schema, writes and queries |
 | `harness` | Domain-agnostic Claude agent loop and MCP client (`harness::mcp`) |
 | `mcp` | `overhead-mcp`, the MCP server, built on the official `rmcp` SDK |
+| `api` | `overhead serve`: axum JSON API, area and ZIP lookup, cached Claude classification |
 | root | `overhead` CLI |
 
 ## Design notes

@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 use store::Store;
 use track::Tracker;
 
+mod common;
+
 fn snapshot(at_ms: i64, aircraft: Value) -> Snapshot {
     serde_json::from_value(json!({ "now": at_ms, "ac": aircraft })).unwrap()
 }
@@ -69,7 +71,7 @@ async fn tools_over_mcp() {
 
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let server = OverheadServer::new(store).serve(server_io).await.unwrap();
+        let server = OverheadServer::new(Some(store), common::live_service()).serve(server_io).await.unwrap();
         server.waiting().await.unwrap();
     });
     let client = ().serve(client_io).await.unwrap();
@@ -77,7 +79,7 @@ async fn tools_over_mcp() {
     let info = client.peer_info().expect("server info");
     assert_eq!(info.server_info.as_ref().unwrap().name, "overhead-mcp");
     assert!(info.instructions.as_deref().unwrap().contains("receiver's location"));
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 5);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 7);
 
     let stats = call(&client, "stats", json!({})).await;
     assert_eq!(ok(&stats)["passes"], 2);

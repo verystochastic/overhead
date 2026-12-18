@@ -42,6 +42,11 @@ impl Area {
 pub trait Source: Send + Sync {
     /// Every aircraft currently inside `area`.
     async fn fetch(&self, area: Area) -> Result<Snapshot>;
+    /// The aircraft with this ICAO hex, wherever it is. The snapshot is empty when the
+    /// network is not hearing it.
+    async fn fetch_hex(&self, hex: &str) -> Result<Snapshot> {
+        bail!("{} cannot look aircraft up by hex ({hex})", self.name())
+    }
     /// Short name for logs and attribution.
     fn name(&self) -> &'static str;
     /// The fastest polling interval the provider's terms allow.
@@ -76,6 +81,20 @@ impl Provider {
 }
 
 impl Provider {
+    fn hex_url(self, hex: &str) -> String {
+        match self {
+            Provider::AdsbFi => format!("https://opendata.adsb.fi/api/v2/hex/{hex}"),
+            Provider::AdsbLol => format!("https://api.adsb.lol/v2/hex/{hex}"),
+        }
+    }
+
+    /// Whether the provider's terms allow commercial reuse of its data.
+    /// adsb.fi open data is personal and non-commercial only; adsb.lol is ODbL, which
+    /// allows it with attribution (and share-alike for derived databases).
+    pub fn allows_commercial_use(self) -> bool {
+        matches!(self, Provider::AdsbLol)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Provider::AdsbFi => "adsb.fi",
@@ -116,10 +135,8 @@ impl HttpSource {
     }
 }
 
-#[async_trait]
-impl Source for HttpSource {
-    async fn fetch(&self, area: Area) -> Result<Snapshot> {
-        let url = self.provider.url(area);
+impl HttpSource {
+    async fn get(&self, url: String) -> Result<Snapshot> {
         let resp = self
             .http
             .get(&url)
@@ -139,6 +156,17 @@ impl Source for HttpSource {
             );
         }
         serde_json::from_slice(&body).with_context(|| format!("parsing {} response", self.provider))
+    }
+}
+
+#[async_trait]
+impl Source for HttpSource {
+    async fn fetch(&self, area: Area) -> Result<Snapshot> {
+        self.get(self.provider.url(area)).await
+    }
+
+    async fn fetch_hex(&self, hex: &str) -> Result<Snapshot> {
+        self.get(self.provider.hex_url(hex)).await
     }
 
     fn name(&self) -> &'static str {
@@ -172,6 +200,14 @@ mod tests {
         assert_eq!(
             Provider::AdsbLol.url(a),
             "https://api.adsb.lol/v2/point/47.45/-122.31/25"
+        );
+        assert_eq!(
+            Provider::AdsbLol.hex_url("a30460"),
+            "https://api.adsb.lol/v2/hex/a30460"
+        );
+        assert_eq!(
+            Provider::AdsbFi.hex_url("a30460"),
+            "https://opendata.adsb.fi/api/v2/hex/a30460"
         );
     }
 }

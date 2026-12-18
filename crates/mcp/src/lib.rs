@@ -6,8 +6,16 @@
 //! results with `isError: true`, so the model sees the message instead of a
 //! protocol error.
 //!
-//! Nothing here reveals the receiver's location: tools report distances from
-//! it, never the point itself.
+//! Two groups of tools:
+//! - **Live** (`live_flights`, `live_flight`): what is in the air right now anywhere,
+//!   straight from the public feed. They need no database and no API key, so they
+//!   work right after cloning.
+//! - **History** (`stats`, `recent_passes`, ...): the log recorded by `overhead
+//!   ingest` around one receiver. They need SurrealDB; without it they return an
+//!   error that explains how to set it up.
+//!
+//! Nothing here reveals the receiver's location: history tools report distances
+//! from it, never the point itself.
 
 use std::sync::Arc;
 
@@ -17,14 +25,25 @@ use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler};
 use serde::{Deserialize, Serialize};
+use api::query::ListParams;
+use api::service::{Flight, FlightList};
+use api::{ApiError, FlightService};
 use store::{AircraftProfile, PassSummary, Stats, Store, TrackPoint, Visitor};
 
 pub const INSTRUCTIONS: &str = "\
-These tools read overhead's log of aircraft that flew near one fixed receiver location. \
-Live ADS-B data comes from adsb.fi or adsb.lol; position reports are grouped into passes \
-(one aircraft's continuous visit).
+Two kinds of tools.
 
-- Start with stats to see how much data exists and what time range it covers.
+Live tools (live_flights, live_flight) show aircraft in the air right now anywhere, from \
+public ADS-B data (adsb.lol, ODbL). Search an area by lat/lon or by US ZIP code. \
+category is a rule-based guess; use the callsign, type and registration to describe a \
+flight yourself. Positions are live and change every few seconds.
+
+History tools (stats, recent_passes, aircraft, pass_track, frequent_visitors) read \
+overhead's log of aircraft that flew near one fixed receiver location; position reports \
+are grouped into passes (one aircraft's continuous visit). They need the local database. \
+If they report that no database is connected, use the live tools instead.
+
+- For history, start with stats to see how much data exists and what time range it covers.
 - All times are UTC. Distances are nautical miles from the receiver, altitudes are feet.
 - A pass with closed=false is still in progress.
 - owner_operator is null when the owner opted out of public tracking (FAA LADD/PIA); \
@@ -35,6 +54,14 @@ don't try to work out who they are.
 fn failed(e: impl std::fmt::Display) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))])
 }
+
+fn api_failed(e: ApiError) -> CallToolResult {
+    failed(format!("{}: {}", e.code, e.message))
+}
+
+pub const NO_DATABASE: &str = "No history database is connected, so this tool has no data. \
+The live tools (live_flights, live_flight) work without one. To record history, run \
+SurrealDB and `overhead ingest` as described in the README, then restart this server.";
 
 fn check_distance(within_nm: Option<f64>) -> Result<(), CallToolResult> {
     match within_nm {
@@ -49,6 +76,31 @@ fn check_range(name: &str, value: u32, min: u32, max: u32) -> Result<(), CallToo
     } else {
         Err(failed(format!("'{name}' must be between {min} and {max}")))
     }
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct LiveFlightsArgs {
+    /// Centre latitude in decimal degrees. Give with lon.
+    #[serde(default)]
+    pub lat: Option<f64>,
+    /// Centre longitude in decimal degrees. Give with lat.
+    #[serde(default)]
+    pub lon: Option<f64>,
+    /// A 5-digit US ZIP code to use as the centre, when lat/lon are not given.
+    #[serde(default)]
+    pub zip: Option<String>,
+    /// Search radius in nautical miles (up to 100). Default 25.
+    #[serde(default)]
+    pub radius_nm: Option<f64>,
+    /// Maximum aircraft to return, nearest first (1-200). Default 50.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct LiveFlightArgs {
+    /// ICAO 24-bit address as 6 hex digits, e.g. a1b2c3 (from live_flights).
+    pub icao_hex: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -148,23 +200,59 @@ pub struct Visitors {
 
 #[derive(Clone)]
 pub struct OverheadServer {
-    store: Arc<Store>,
+    store: Option<Arc<Store>>,
+    live: Arc<FlightService>,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router]
 impl OverheadServer {
-    pub fn new(store: Store) -> Self {
+    /// `store` is the history database, if one is available.
+    pub fn new(store: Option<Store>, live: Arc<FlightService>) -> Self {
         Self {
-            store: Arc::new(store),
+            store: store.map(Arc::new),
+            live,
             tool_router: Self::tool_router(),
         }
+    }
+
+    fn history(&self) -> Result<&Store, CallToolResult> {
+        self.store.as_deref().ok_or_else(|| failed(NO_DATABASE))
+    }
+
+    /// Aircraft in the air right now around a point, nearest first, from live public
+    /// ADS-B data. Give lat and lon, or a US ZIP code. Works anywhere, without the
+    /// history database. Returns the area searched, and per aircraft its callsign,
+    /// registration, type, rule-based category and live position.
+    #[tool(annotations(title = "Live flights in an area", read_only_hint = true, open_world_hint = true))]
+    async fn live_flights(&self, Parameters(args): Parameters<LiveFlightsArgs>) -> Result<Json<FlightList>, CallToolResult> {
+        let limit = args.limit.unwrap_or(50);
+        check_range("limit", limit, 1, 200)?;
+        let params = ListParams {
+            lat: args.lat.map(|v| v.to_string()),
+            lon: args.lon.map(|v| v.to_string()),
+            radius_nm: args.radius_nm.map(|v| v.to_string()),
+            zip: args.zip,
+        };
+        let search = api::query::resolve(&params).map_err(api_failed)?;
+        let mut list = self.live.flights(search).await.map_err(api_failed)?;
+        list.flights.truncate(limit as usize);
+        Ok(Json(list))
+    }
+
+    /// One aircraft right now by ICAO hex, from live public ADS-B data: identity,
+    /// rule-based category and live position. Errors with not_tracked if no receiver
+    /// is hearing it at the moment.
+    #[tool(annotations(title = "Live flight", read_only_hint = true, open_world_hint = true))]
+    async fn live_flight(&self, Parameters(args): Parameters<LiveFlightArgs>) -> Result<Json<Flight>, CallToolResult> {
+        let detail = self.live.flight(&args.icao_hex).await.map_err(api_failed)?;
+        Ok(Json(detail.flight))
     }
 
     /// Counts of aircraft, passes and positions stored, and the time range covered.
     #[tool(annotations(title = "Database stats", read_only_hint = true, open_world_hint = false))]
     async fn stats(&self) -> Result<Json<Stats>, CallToolResult> {
-        self.store.stats().await.map(Json).map_err(failed)
+        self.history()?.stats().await.map(Json).map_err(failed)
     }
 
     /// Passes that started within the last N hours, newest first, with aircraft type,
@@ -178,7 +266,7 @@ impl OverheadServer {
         let since = Utc::now() - Duration::hours(args.hours.into());
         // Filtering military passes happens after the query, so fetch generously.
         let fetch = if args.military_only { 1000 } else { args.limit as usize };
-        let mut passes = self.store.passes_since(since, args.within_nm, fetch).await.map_err(failed)?;
+        let mut passes = self.history()?.passes_since(since, args.within_nm, fetch).await.map_err(failed)?;
         if args.military_only {
             passes.retain(|p| p.military);
         }
@@ -195,7 +283,7 @@ impl OverheadServer {
             return Err(failed("'id' must not be empty"));
         }
         let profile = self
-            .store
+            .history()?
             .aircraft_profile(&args.id, args.recent_passes as usize)
             .await
             .map_err(failed)?;
@@ -208,7 +296,7 @@ impl OverheadServer {
     async fn pass_track(&self, Parameters(args): Parameters<PassTrackArgs>) -> Result<Json<Track>, CallToolResult> {
         check_range("max_points", args.max_points, 2, 500)?;
         let points = self
-            .store
+            .history()?
             .pass_track(args.pass_id.trim(), args.max_points as usize)
             .await
             .map_err(failed)?;
@@ -226,7 +314,7 @@ impl OverheadServer {
         check_distance(args.within_nm)?;
         let since = Utc::now() - Duration::days(args.days.into());
         let visitors = self
-            .store
+            .history()?
             .frequent_visitors(since, args.within_nm, args.limit as usize)
             .await
             .map_err(failed)?;
@@ -252,10 +340,15 @@ mod tests {
         let tools = OverheadServer::tool_router().list_all();
         let mut names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
         names.sort();
-        assert_eq!(names, ["aircraft", "frequent_visitors", "pass_track", "recent_passes", "stats"]);
+        assert_eq!(
+            names,
+            ["aircraft", "frequent_visitors", "live_flight", "live_flights", "pass_track", "recent_passes", "stats"]
+        );
         for t in &tools {
             let a = t.annotations.as_ref().expect("annotations");
             assert_eq!(a.read_only_hint, Some(true), "{}", t.name);
+            // Only the live tools reach outside the local database.
+            assert_eq!(a.open_world_hint, Some(t.name.starts_with("live_")), "{}", t.name);
             assert!(t.output_schema.is_some(), "{} has no output schema", t.name);
             assert!(t.description.as_deref().is_some_and(|d| !d.is_empty()), "{}", t.name);
         }

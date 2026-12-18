@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 store.workspace = true
+api.workspace = true
+adsb.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -23,6 +25,7 @@ rmcp = { version = "3.9.0", features = ["server", "transport-io", "macros"] }
 schemars = "1"
 
 [dev-dependencies]
-adsb.workspace = true
+async-trait.workspace = true
+anyhow.workspace = true
 track.workspace = true
 rmcp = { version = "3.9.0", features = ["client", "server", "transport-io", "macros"] }
