@@ -1,8 +1,38 @@
 # overhead
 
-Overhead logs every aircraft that flies near a location, groups the raw position reports into *passes* (one aircraft's continuous visit), and stores them for analysis. It is written in Rust.
+**A small, complete example of turning a noisy live data stream into answers that people and AI agents can act on.**
 
-Live data comes from [adsb.fi](https://adsb.fi) open data, used under its personal, non-commercial terms, or from [adsb.lol](https://adsb.lol) (ODbL).
+Aircraft broadcast their position every second or so (ADS-B). That firehose is hard to use as it is: reports are sparse, loosely typed, duplicated across polls, and they say nothing about *visits*. Overhead takes the stream from end to end:
+
+1. **Ingest:** it polls open ADS-B feeds politely, with rate limits and exponential backoff.
+2. **Structure:** it groups raw position reports into *passes*, meaning one aircraft's continuous visit.
+3. **Store:** it keeps every pass and position in a typed database.
+4. **Use:** the data reaches people through a dashboard and reaches AI agents through a standard tool interface (MCP).
+
+As of mid-December 2026 it has run for six weeks. In that time it has recorded about 1.8 million positions, about 29,500 passes and about 8,800 distinct airframes. You can then ask in plain English, through Claude or the built-in agent: *"anything unusual in the last month?"*, *"how often does this tail number come by?"*, *"any military traffic today?"*
+
+```mermaid
+flowchart LR
+  F[Open ADS-B feeds<br/>adsb.fi / adsb.lol] -->|poll, back off| I[ingest<br/>Rust]
+  I -->|dedupe, group into passes| DB[(SurrealDB)]
+  DB --> D[Dashboard<br/>run charts, heat map]
+  DB --> M[overhead-mcp<br/>MCP server, read-only tools]
+  M --> C[Claude Code /<br/>any MCP host]
+  M --> A[overhead ask<br/>built-in agent harness]
+```
+
+### How lean practice shows up in the build
+
+- **Visible process, not a black box.** The dashboard uses lean's own tools:
+  - an hourly **run chart with a median centre line**, so a shift in traffic stands out from ordinary variation;
+  - a **day × hour heat map**, to see patterns at a glance;
+  - a **visit-frequency** view, to tell regulars from one-off visitors.
+- **Missing data is not zero.** When ingest was offline, the gap is drawn as a hatched "no signal" span, not as a quiet period. Treating a measurement outage as real data is how teams talk themselves into wrong conclusions.
+- **Quality at the source.** The feed is parsed strictly once, at the edge, so nothing downstream handles malformed data. Privacy is also enforced when data is written, not when it is read: aircraft whose owners opted out of tracking (FAA LADD/PIA) are never stored.
+- **AI with guardrails.** Agents get read-only tools only. Any tool that could change something needs a person's approval, and every agent session is saved as a transcript.
+- **Learning from failure.** In December 2026, ingest stopped for about six days and nothing flagged it. It was found by looking at the dashboard. The next step is the fix that lean calls an *andon*: a health check that raises the alarm when the data stops flowing. That way a person no longer has to happen to notice.
+
+Live data comes from [adsb.fi](https://adsb.fi) open data, used under its personal, non-commercial terms, or from [adsb.lol](https://adsb.lol) (ODbL). The core is written in Rust and the dashboard in plain Python and JavaScript.
 
 ## Status
 
