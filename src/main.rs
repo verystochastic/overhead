@@ -7,6 +7,7 @@ use store::Store;
 use track::Tracker;
 
 mod agent;
+mod serve;
 
 #[derive(Parser)]
 #[command(
@@ -66,6 +67,8 @@ enum Command {
     Ask(agent::AskArgs),
     /// List the tools overhead-mcp offers, as the agent sees them.
     Tools(agent::McpArgs),
+    /// Serve the JSON API (GET /v1/flights, /v1/flights/{icao_hex}) over live data.
+    Serve(serve::ServeArgs),
 }
 
 #[derive(Args)]
@@ -115,6 +118,9 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Ask(args) => return agent::ask(&cli.db, args).await,
         Command::Tools(args) => return agent::tools(&cli.db, args).await,
+        // The API reads the live feed, not the store, so it can answer for any area
+        // without revealing where the receiver is.
+        Command::Serve(args) => return serve::serve(args).await,
         _ => {}
     }
     let d = &cli.db;
@@ -152,7 +158,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Ask(_) | Command::Tools(_) => unreachable!("handled above"),
+        Command::Ask(_) | Command::Tools(_) | Command::Serve(_) => unreachable!("handled above"),
     }
 }
 

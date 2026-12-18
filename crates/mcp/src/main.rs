@@ -1,8 +1,17 @@
 //! `overhead-mcp`: serves overhead's aircraft data to an MCP host over stdio.
 //!
 //!   claude mcp add overhead -- /path/to/target/release/overhead-mcp
+//!
+//! The live tools need nothing else. The history tools also need SurrealDB filled by
+//! `overhead ingest`; without it the server still starts and those tools explain how
+//! to set it up.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use adsb::{HttpSource, Provider};
 use anyhow::Result;
+use api::{Config, FlightService};
 use clap::Parser;
 use overhead_mcp::OverheadServer;
 use rmcp::ServiceExt;
@@ -21,6 +30,9 @@ struct Cli {
     surreal_ns: String,
     #[arg(long, env = "SURREAL_DB", default_value = "home")]
     surreal_db: String,
+    /// Feed for the live tools: adsb.lol (ODbL) or adsb.fi (personal, non-commercial).
+    #[arg(long, env = "OVERHEAD_LIVE_PROVIDER", default_value = "adsb.lol")]
+    live_provider: Provider,
 }
 
 #[tokio::main]
@@ -36,13 +48,28 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let store = Store::connect(&cli.surreal_url, &cli.surreal_user, &cli.surreal_pass, &cli.surreal_ns, &cli.surreal_db).await?;
+    // The history database is optional. Don't let a missing one block startup: MCP
+    // hosts give a server only a few seconds to come up.
+    let connect = Store::connect(&cli.surreal_url, &cli.surreal_user, &cli.surreal_pass, &cli.surreal_ns, &cli.surreal_db);
+    let store = match tokio::time::timeout(Duration::from_secs(3), connect).await {
+        Ok(Ok(store)) => Some(store),
+        Ok(Err(e)) => {
+            tracing::warn!("no history database ({e:#}); live tools only");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("history database at {} did not answer; live tools only", cli.surreal_url);
+            None
+        }
+    };
+    // No classifier: the MCP host is already a model and describes flights itself.
+    let live = Arc::new(FlightService::new(Arc::new(HttpSource::new(cli.live_provider)?), None, Config::default()));
     // No `store.setup()` here: this server is read-only and the ingester owns
     // the schema. Re-running it rebuilds every index (DEFINE INDEX OVERWRITE),
     // which took ~45s on a few days of data and blew the host's 30s startup timeout.
 
-    tracing::info!("overhead-mcp ready");
-    let service = OverheadServer::new(store).serve(rmcp::transport::stdio()).await?;
+    tracing::info!(history = store.is_some(), live = %cli.live_provider, "overhead-mcp ready");
+    let service = OverheadServer::new(store, live).serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
 }
