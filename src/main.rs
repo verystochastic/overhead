@@ -71,10 +71,10 @@ enum Command {
 #[derive(Args)]
 struct IngestArgs {
     /// Centre latitude. Set it in the environment to keep your location out of shell history.
-    #[arg(long, env = "OVERHEAD_LAT", allow_negative_numbers = true)]
+    #[arg(long, env = "OVERHEAD_LAT", allow_negative_numbers = true, hide_env_values = true)]
     lat: f64,
     /// Centre longitude.
-    #[arg(long, env = "OVERHEAD_LON", allow_negative_numbers = true)]
+    #[arg(long, env = "OVERHEAD_LON", allow_negative_numbers = true, hide_env_values = true)]
     lon: f64,
     /// Radius in nautical miles (1 nm = 1.852 km).
     #[arg(long, env = "OVERHEAD_RADIUS_NM", default_value_t = 25.0)]
@@ -88,6 +88,13 @@ struct IngestArgs {
     /// Seconds of silence after which an aircraft's pass ends.
     #[arg(long, default_value_t = 300)]
     gap_secs: i64,
+    /// Longer gap for aircraft last heard low or on the ground, and for light
+    /// aircraft and helicopters, which drop out of coverage in the circuit.
+    #[arg(long, default_value_t = 900)]
+    low_gap_secs: i64,
+    /// Altitude in feet below which an aircraft gets the low gap.
+    #[arg(long, default_value_t = track::DEFAULT_LOW_ALT_FT)]
+    low_alt_ft: i32,
     /// Stop after this many polls. Runs until Ctrl-C when omitted.
     #[arg(long)]
     polls: Option<u64>,
@@ -119,7 +126,6 @@ async fn main() -> Result<()> {
         &d.surreal_db,
     )
     .await?;
-    store.setup().await?;
 
     match cli.command {
         Command::Ingest(args) => ingest(store, args).await,
@@ -161,7 +167,15 @@ async fn ingest(store: Store, args: IngestArgs) -> Result<()> {
             source.min_interval()
         );
     }
-    let mut tracker = Tracker::new(chrono::Duration::seconds(args.gap_secs));
+    // Only the ingester applies the schema. Readers (stats, passes, overhead-mcp)
+    // must not: concurrent DEFINE ... OVERWRITE transactions conflict, and
+    // rebuilding the indexes is slow on a full database.
+    store.setup().await?;
+    let mut tracker = Tracker::with_low_gap(
+        chrono::Duration::seconds(args.gap_secs),
+        chrono::Duration::seconds(args.low_gap_secs),
+        args.low_alt_ft,
+    );
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 

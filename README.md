@@ -63,6 +63,27 @@ export ANTHROPIC_API_KEY=...
 - **Structured results.** The model receives a tool's `structuredContent` when there is one. A tool error comes back as an error result carrying the server's message.
 - **Transcripts.** Each session is saved as JSONL in `agent-runs/`.
 
+## Dashboard
+
+`dashboard/server.py` is a read-only web dashboard (Python standard library, no build step) over the same SurrealDB data. It has these panels:
+
+- a live three.js radar
+- an hourly run chart with a median centre line
+- daily new vs returning airframes
+- visit frequency
+- a day × hour activity matrix
+- altitude bands and type mix
+- the most frequent visitors
+- a military and emergency log
+
+Gaps where ingest was offline are drawn as hatched "no signal" spans, not as zero traffic.
+
+```sh
+python3 dashboard/server.py     # http://127.0.0.1:8787  (DASHBOARD_PORT / DASHBOARD_HOST to change)
+```
+
+It reads `OVERHEAD_LAT`/`OVERHEAD_LON` from the environment or `~/.config/overhead/env`, and uses them only on the server to turn positions into bearing and range. Coordinates never reach the browser.
+
 ## Layout
 
 | Crate | Role |

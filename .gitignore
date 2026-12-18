@@ -3,3 +3,4 @@
 agent-runs/
 reports/
 history.txt
+__pycache__/

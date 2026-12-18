@@ -37,7 +37,9 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let store = Store::connect(&cli.surreal_url, &cli.surreal_user, &cli.surreal_pass, &cli.surreal_ns, &cli.surreal_db).await?;
-    store.setup().await?;
+    // No `store.setup()` here: this server is read-only and the ingester owns
+    // the schema. Re-running it rebuilds every index (DEFINE INDEX OVERWRITE),
+    // which took ~45s on a few days of data and blew the host's 30s startup timeout.
 
     tracing::info!("overhead-mcp ready");
     let service = OverheadServer::new(store).serve(rmcp::transport::stdio()).await?;

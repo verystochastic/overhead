@@ -3,6 +3,10 @@
 //! A pass is one continuous visit by one aircraft: it starts with the first position
 //! heard and ends once the aircraft has been silent for longer than the gap
 //! threshold. Pure logic, no I/O, so it is easy to test and to benchmark.
+//!
+//! Aircraft flying low, or light aircraft and helicopters, drop below the
+//! receivers' coverage for minutes at a time (circuits, touch-and-goes, hospital
+//! pads). They get a longer gap so one training sortie stays one pass.
 
 use std::collections::HashMap;
 
@@ -64,18 +68,59 @@ pub struct Update {
     pub closed: Vec<Pass>,
 }
 
+/// Light (A1), rotorcraft (A7), glider (B1), ultralight (B4) and UAV (B6).
+const LOW_COVERAGE_CATEGORIES: &[&str] = &["A1", "A7", "B1", "B4", "B6"];
+
+/// Default altitude below which an aircraft counts as low.
+pub const DEFAULT_LOW_ALT_FT: i32 = 3000;
+
+struct OpenPass {
+    pass: Pass,
+    /// Last heard low, on the ground, or a light/rotorcraft category: may vanish
+    /// from coverage for a while and come back, so it gets `low_gap`.
+    low: bool,
+}
+
 pub struct Tracker {
     gap: Duration,
-    open: HashMap<String, Pass>,
+    low_gap: Duration,
+    low_alt_ft: i32,
+    open: HashMap<String, OpenPass>,
 }
 
 impl Tracker {
     /// `gap`: how long an aircraft can go unheard before its pass is closed.
+    /// Every aircraft gets the same gap; see [`Tracker::with_low_gap`].
     pub fn new(gap: Duration) -> Self {
+        Self::with_low_gap(gap, gap, DEFAULT_LOW_ALT_FT)
+    }
+
+    /// Like [`Tracker::new`], but aircraft last heard below `low_alt_ft`, on the
+    /// ground, or in a light/rotorcraft category get `low_gap` instead of `gap`.
+    pub fn with_low_gap(gap: Duration, low_gap: Duration, low_alt_ft: i32) -> Self {
         Self {
             gap,
+            low_gap: low_gap.max(gap),
+            low_alt_ft,
             open: HashMap::new(),
         }
+    }
+
+    fn gap_for(&self, open: &OpenPass) -> Duration {
+        if open.low {
+            self.low_gap
+        } else {
+            self.gap
+        }
+    }
+
+    fn is_low(&self, ac: &adsb::Aircraft) -> bool {
+        ac.on_ground()
+            || ac.altitude_ft().is_some_and(|a| a < self.low_alt_ft)
+            || ac
+                .category
+                .as_deref()
+                .is_some_and(|c| LOW_COVERAGE_CATEGORIES.contains(&c))
     }
 
     pub fn open_passes(&self) -> usize {
@@ -96,29 +141,35 @@ impl Tracker {
                 continue;
             }
 
-            if let Some(pass) = self.open.get(&ac.hex) {
-                if at <= pass.last_seen {
+            if let Some(open) = self.open.get(&ac.hex) {
+                if at <= open.pass.last_seen {
                     continue; // Same report as the last poll.
                 }
-                if at - pass.last_seen > self.gap {
-                    update.closed.push(self.open.remove(&ac.hex).unwrap());
+                if at - open.pass.last_seen > self.gap_for(open) {
+                    update.closed.push(self.open.remove(&ac.hex).unwrap().pass);
                 }
             }
 
-            let pass = self.open.entry(ac.hex.clone()).or_insert_with(|| Pass {
-                id: new_pass_id(&ac.hex, at),
-                hex: ac.hex.clone(),
-                first_seen: at,
-                last_seen: at,
-                callsigns: Vec::new(),
-                squawks: Vec::new(),
-                closest_nm: None,
-                min_alt_ft: None,
-                max_alt_ft: None,
-                seen_on_ground: false,
-                emergency: false,
-                positions: 0,
+            let low = self.is_low(ac);
+            let open = self.open.entry(ac.hex.clone()).or_insert_with(|| OpenPass {
+                low,
+                pass: Pass {
+                    id: new_pass_id(&ac.hex, at),
+                    hex: ac.hex.clone(),
+                    first_seen: at,
+                    last_seen: at,
+                    callsigns: Vec::new(),
+                    squawks: Vec::new(),
+                    closest_nm: None,
+                    min_alt_ft: None,
+                    max_alt_ft: None,
+                    seen_on_ground: false,
+                    emergency: false,
+                    positions: 0,
+                },
             });
+            open.low = low;
+            let pass = &mut open.pass;
 
             pass.last_seen = at;
             pass.positions += 1;
@@ -150,15 +201,14 @@ impl Tracker {
             update.active.push(pass.clone());
         }
 
-        let gap = self.gap;
         let expired: Vec<String> = self
             .open
             .iter()
-            .filter(|(_, p)| snap.at - p.last_seen > gap)
+            .filter(|(_, o)| snap.at - o.pass.last_seen > self.gap_for(o))
             .map(|(hex, _)| hex.clone())
             .collect();
         for hex in expired {
-            update.closed.push(self.open.remove(&hex).unwrap());
+            update.closed.push(self.open.remove(&hex).unwrap().pass);
         }
 
         update
@@ -166,7 +216,7 @@ impl Tracker {
 
     /// Close every open pass, e.g. on shutdown.
     pub fn flush(&mut self) -> Vec<Pass> {
-        self.open.drain().map(|(_, p)| p).collect()
+        self.open.drain().map(|(_, o)| o.pass).collect()
     }
 }
 
@@ -315,6 +365,52 @@ mod tests {
             Some(4000),
             "ground reports don't count as altitude"
         );
+    }
+
+    fn two_gap_tracker() -> Tracker {
+        Tracker::with_low_gap(Duration::seconds(300), Duration::seconds(900), 3000)
+    }
+
+    #[test]
+    fn low_aircraft_get_the_longer_gap() {
+        let mut tr = two_gap_tracker();
+        let first = tr.observe(&snap(0, vec![ac("abc", 1500, 2.0)])).active[0]
+            .id
+            .clone();
+        // Ducked below coverage in the circuit for 8 minutes: still the same pass.
+        assert!(tr.observe(&snap(480, vec![])).closed.is_empty());
+        let u = tr.observe(&snap(490, vec![ac("abc", 1200, 1.0)]));
+        assert!(u.closed.is_empty());
+        assert_eq!(u.active[0].id, first);
+        assert_eq!(u.active[0].positions, 2);
+        // Gone for longer than the low gap: closed.
+        assert_eq!(tr.observe(&snap(490 + 901, vec![])).closed.len(), 1);
+    }
+
+    #[test]
+    fn high_aircraft_keep_the_short_gap() {
+        let mut tr = two_gap_tracker();
+        tr.observe(&snap(0, vec![ac("abc", 35000, 10.0)]));
+        assert_eq!(tr.observe(&snap(301, vec![])).closed.len(), 1);
+    }
+
+    #[test]
+    fn light_category_gets_the_longer_gap_at_any_altitude() {
+        let mut tr = two_gap_tracker();
+        let mut cessna = ac("abc", 5500, 8.0);
+        cessna.category = Some("A1".into());
+        tr.observe(&snap(0, vec![cessna]));
+        assert!(tr.observe(&snap(600, vec![])).closed.is_empty());
+        assert_eq!(tr.observe(&snap(901, vec![])).closed.len(), 1);
+    }
+
+    #[test]
+    fn low_flag_follows_the_latest_position() {
+        let mut tr = two_gap_tracker();
+        tr.observe(&snap(0, vec![ac("abc", 1500, 2.0)]));
+        // Climbed out to cruise: back on the short gap.
+        tr.observe(&snap(10, vec![ac("abc", 9000, 6.0)]));
+        assert_eq!(tr.observe(&snap(311, vec![])).closed.len(), 1);
     }
 
     #[test]

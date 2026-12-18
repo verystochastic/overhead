@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OVERHEAD // SECTOR TRAFFIC COMMAND</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div class="scan" aria-hidden="true"></div>
+
+<header class="top">
+  <div class="crest" aria-hidden="true">
+    <svg viewBox="0 0 64 64"><g fill="none" stroke="currentColor" stroke-width="2.5">
+      <circle cx="32" cy="32" r="28"/><circle cx="32" cy="32" r="11"/>
+      <path d="M32 4v17M32 43v17M4 32h17M43 32h17M12.2 12.2l12 12M39.8 39.8l12 12M51.8 12.2l-12 12M24.2 39.8l-12 12"/>
+    </g></svg>
+  </div>
+  <div class="title">
+    <div class="glyphs" aria-hidden="true">⟊⟒⌇⊑⏃⋔ ⟟⎅⟒⍜ ⌰⍜⏁⟒</div>
+    <h1>SECTOR TRAFFIC COMMAND</h1>
+    <div class="sub">OVERHEAD · ADS-B SURVEILLANCE · <span id="window-label">ALL RECORDS</span></div>
+  </div>
+  <div class="status">
+    <div class="pill" id="link"><span class="dot"></span><span id="link-text">ESTABLISHING LINK</span></div>
+    <div class="clock" id="clock">--:--:--</div>
+    <div class="tz" id="tz"></div>
+  </div>
+</header>
+
+<nav class="filters" aria-label="Time range">
+  <span class="flabel">TIME RANGE</span>
+  <div class="seg" id="range" role="radiogroup">
+    <button data-days="1" role="radio">24H</button>
+    <button data-days="3" role="radio">3D</button>
+    <button data-days="7" role="radio">7D</button>
+    <button data-days="14" role="radio">14D</button>
+    <button data-days="all" role="radio" class="on" aria-checked="true">ALL</button>
+  </div>
+  <span class="fnote" id="cov-note"></span>
+</nav>
+
+<main class="grid" id="main">
+  <section class="kpis" id="kpis" aria-label="Key figures"></section>
+
+  <section class="panel radar-panel">
+    <div class="ph"><span class="pt">TACTICAL // LIVE CONTACTS</span><span class="pm" id="radar-meta">—</span></div>
+    <div id="radar" class="radar" aria-label="3D radar of aircraft in range: bearing, range and altitude"></div>
+    <div class="legend radar-legend">
+      <span><i class="k k-civ"></i>CIVIL</span>
+      <span><i class="k k-mil"></i>MILITARY</span>
+      <span><i class="k k-emg"></i>EMERGENCY SQUAWK</span>
+      <span class="hint">DRAG TO ORBIT · SCROLL TO ZOOM · HEIGHT = ALTITUDE</span>
+    </div>
+  </section>
+
+  <section class="panel contacts-panel">
+    <div class="ph"><span class="pt">CONTACT MANIFEST</span><span class="pm" id="contacts-count">—</span></div>
+    <div class="tablewrap"><table class="tbl" id="contacts">
+      <thead><tr><th>IDENT</th><th>TYPE</th><th class="n">BRG</th><th class="n">RNG NM</th><th class="n">ALT FT</th><th class="n">GS KT</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+
+  <section class="panel wide">
+    <div class="ph">
+      <span class="pt">TRAFFIC VOLUME // RUN CHART</span>
+      <span class="pm">
+        <span class="seg mini" id="gran">
+          <button data-g="hour" class="on">PER HOUR</button><button data-g="day">PER DAY</button>
+        </span>
+        <button class="tview" data-for="run">TABLE</button>
+      </span>
+    </div>
+    <p class="cap" id="run-cap"></p>
+    <div class="chart" id="run" style="height:280px"></div>
+    <div class="legend">
+      <span><i class="k k-line"></i><b id="run-series">PASSES STARTED PER HOUR</b></span>
+      <span><i class="k k-dash"></i>MEDIAN (CENTRE LINE)</span>
+      <span><i class="k k-gap"></i>NO SIGNAL · INGEST OFFLINE</span>
+    </div>
+    <div class="tableview" id="run-table" hidden></div>
+  </section>
+
+  <section class="panel span8">
+    <div class="ph"><span class="pt">REPEAT VISITORS // DAILY AIRFRAMES</span><span class="pm"><button class="tview" data-for="rep">TABLE</button></span></div>
+    <p class="cap">Distinct airframes per day. <b>Returning</b> means that airframe was logged on an earlier day. PART marks days with under 18h of signal.</p>
+    <div class="chart" id="rep" style="height:250px"></div>
+    <div class="legend">
+      <span><i class="k k-ret"></i>RETURNING</span>
+      <span><i class="k k-new"></i>FIRST SIGHTING</span>
+    </div>
+    <div class="tableview" id="rep-table" hidden></div>
+  </section>
+
+  <section class="panel span4">
+    <div class="ph"><span class="pt">VISIT FREQUENCY</span><span class="pm">AIRFRAMES</span></div>
+    <p class="cap">How many times each airframe passed through in the window.</p>
+    <div class="chart" id="freq" style="height:250px"></div>
+  </section>
+
+  <section class="panel span6">
+    <div class="ph"><span class="pt">ACTIVITY MATRIX // DAY × HOUR</span><span class="pm" id="heat-tz">LOCAL TIME</span></div>
+    <p class="cap">Average passes per hour of signal. Hatched cells had no coverage.</p>
+    <div class="chart" id="heat" style="height:250px"></div>
+    <div class="legend" id="heat-legend"></div>
+  </section>
+
+  <section class="panel span3">
+    <div class="ph"><span class="pt">ALTITUDE BAND</span><span class="pm">PASSES</span></div>
+    <p class="cap">Lowest altitude reached during each pass.</p>
+    <div class="chart" id="alt" style="height:250px"></div>
+  </section>
+
+  <section class="panel span3">
+    <div class="ph"><span class="pt">AIRFRAME CLASS</span><span class="pm">TOP 10</span></div>
+    <p class="cap">Passes by ICAO type designator.</p>
+    <div class="chart" id="types" style="height:250px"></div>
+  </section>
+
+  <section class="panel span7">
+    <div class="ph"><span class="pt">MOST FREQUENT VISITORS</span><span class="pm">TOP 15</span></div>
+    <div class="tablewrap"><table class="tbl" id="top">
+      <thead><tr><th>#</th><th>REG</th><th>TYPE</th><th>OPERATOR</th><th>CALLSIGNS</th><th class="n">PASSES</th><th class="n">DAYS</th><th class="n">LAST SEEN</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+
+  <section class="panel span5">
+    <div class="ph"><span class="pt">PRIORITY LOG</span><span class="pm">MILITARY · EMERGENCY</span></div>
+    <ol class="log" id="log"></ol>
+  </section>
+</main>
+
+<footer class="foot">
+  <span>DATA: adsb.fi open data (personal, non-commercial) / adsb.lol (ODbL). Owners in FAA LADD/PIA are never stored.</span>
+  <span id="gen"></span>
+</footer>
+
+<div class="tip" id="tip" role="tooltip" hidden></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
